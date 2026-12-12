@@ -425,6 +425,8 @@ export function GameProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef(state)
   const syncInFlightRef = useRef(false)
   const queueAnotherSyncRef = useRef(false)
+  /** The running worker pass and the account lifetime that owns it (SYN-1A). */
+  const syncRunRef = useRef<{ owner: object; promise: Promise<void> } | null>(null)
   /** Seeded from localStorage so cloud hydration cannot race ahead of the pending-sync restore effect. */
   const pendingSyncRef = useRef(getPendingSyncFlag())
   const debounceTimerRef = useRef<number | null>(null)
@@ -1195,10 +1197,15 @@ export function GameProvider({ children }: { children: ReactNode }) {
 
     if (syncInFlightRef.current) {
       queueAnotherSyncRef.current = true
-      return
+      // Callers that need their own account's upload use runOwnCloudSync, which never
+      // treats another account's run as its own.
+      return syncRunRef.current?.promise
     }
 
     syncInFlightRef.current = true
+    let releaseRun!: () => void
+    const run = { owner: account, promise: new Promise<void>(resolve => { releaseRun = resolve }) }
+    syncRunRef.current = run
     try {
       do {
         if (!isCurrentAccount()) return
@@ -1213,20 +1220,40 @@ export function GameProvider({ children }: { children: ReactNode }) {
       } while (queueAnotherSyncRef.current)
     } finally {
       syncInFlightRef.current = false
+      if (syncRunRef.current === run) syncRunRef.current = null
       if (queueAnotherSyncRef.current && !isCurrentAccount() && accountRef.current.active) {
         // The current account's effect must claim the released worker, not this stale owner.
         setSyncRetryTick(tick => tick + 1)
       }
       refreshParkingState()
+      releaseRun()
     }
-  }, [isConfigured, isCurrentAccount, isOnline, refreshParkingState, syncParkedRecord, userId])
+  }, [account, isConfigured, isCurrentAccount, isOnline, refreshParkingState, syncParkedRecord, userId])
+
+  /**
+   * Resolve only after a worker pass owned by this account has run (SYN-1A). A pass that is
+   * already in flight for this account is joined; another account's pass is awaited only as a
+   * worker-release signal before this account starts or joins its own pass.
+   */
+  const runOwnCloudSync = useCallback(async () => {
+    for (;;) {
+      if (!isCurrentAccount()) return
+      const running = syncInFlightRef.current ? syncRunRef.current : null
+      if (running && running.owner !== account) {
+        await running.promise
+        continue
+      }
+      await runCloudSync()
+      return
+    }
+  }, [account, isCurrentAccount, runCloudSync])
 
   const flushCloudSync = useCallback(async (): Promise<FlushCloudSyncResult> => {
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current)
       debounceTimerRef.current = null
     }
-    await runCloudSync()
+    await runOwnCloudSync()
     if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }
     const activeId = getActiveLocalGameId(userId)
     const activeRecord = activeId ? getParkedGameRecord(activeId, userId) : null
@@ -1241,7 +1268,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       return { ok: false, reason: 'Latest changes could not be synced. Try again.' }
     }
     return { ok: true }
-  }, [isCurrentAccount, isOnline, runCloudSync, userId])
+  }, [isCurrentAccount, isOnline, runOwnCloudSync, userId])
 
   const recoverDeletedEventParticipantSources = useCallback(
     async (): Promise<FlushCloudSyncResult> => {
@@ -1271,7 +1298,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       }
       stateRef.current = recoveryState
       dispatch({ type: 'HYDRATE_STATE', state: recoveryState })
-      await runCloudSync()
+      await runOwnCloudSync()
       if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }
 
       const result = getParkedGameRecord(localGameId, userId)?.gameState ?? stateRef.current
@@ -1283,7 +1310,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       }
       return { ok: true }
     },
-    [isCurrentAccount, runCloudSync, userId]
+    [isCurrentAccount, runOwnCloudSync, userId]
   )
 
   const flushCloudGameSync = useCallback(async (
@@ -1293,7 +1320,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(debounceTimerRef.current)
       debounceTimerRef.current = null
     }
-    await runCloudSync()
+    await runOwnCloudSync()
     if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }
     if (!isOnline) {
       return { ok: false, reason: 'Offline - connect to sync before continuing' }
@@ -1328,7 +1355,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       }
     }
     return { ok: true }
-  }, [isCurrentAccount, isOnline, runCloudSync, userId])
+  }, [isCurrentAccount, isOnline, runOwnCloudSync, userId])
 
   const enableEventCloudSync = useCallback(async (): Promise<FlushCloudSyncResult> => {
     if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }

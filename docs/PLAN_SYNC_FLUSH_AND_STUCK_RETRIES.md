@@ -1,6 +1,6 @@
 # SYN-1 - Finalize waits for sync; stuck games stop retrying
 
-**Status:** Proposed. Implementation waits for owner approval of this plan.
+**Status:** Approved (#525). SYN-1A implemented for review; SYN-1B next.
 **Scope:** `src/context/GameContext.tsx` cloud sync worker, `src/lib/gameParking.ts`
 retry scheduling, and the finalize/flush callers in Game Info and summaries.
 **Trigger:** 2026-12-12 field report. The Basketball game "Rebels vs Centinial"
@@ -177,3 +177,14 @@ No data change is required for the Centinial game. The cloud has every event.
 Once 1A ships, Sync and Review finalizes it even while other games sync. Once
 1B ships, the Wayzata and Baseball test copies show their error and stop
 retrying. Clearing or exporting them stays the owner's choice.
+
+## 6. Delivery record
+
+- **SYN-1A:** `GameContext` keeps `syncRunRef` (`{ owner, promise }`) for the
+  running worker pass. A same-account `runCloudSync()` call during a run
+  returns that pass's promise. `runOwnCloudSync()` (used by `flushCloudSync`,
+  `flushCloudGameSync` and deleted-source recovery) awaits another account's
+  pass only as a release signal, rechecks the account, then starts or joins its
+  own pass. `GameContextSyncLifetime.test.ts` covers joining a background
+  upload, an edit made mid-pass, an A/B account hand-off, and a further account
+  change; the first three fail without the change.
