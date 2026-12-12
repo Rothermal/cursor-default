@@ -181,10 +181,14 @@ retrying. Clearing or exporting them stays the owner's choice.
 ## 6. Delivery record
 
 - **SYN-1A:** `GameContext` keeps `syncRunRef` (`{ owner, promise }`) for the
-  running worker pass. A same-account `runCloudSync()` call during a run
-  returns that pass's promise. `runOwnCloudSync()` (used by `flushCloudSync`,
+  running worker pass. `runOwnCloudSync(matches)` (used by `flushCloudSync`,
   `flushCloudGameSync` and deleted-source recovery) awaits another account's
-  pass only as a release signal, rechecks the account, then starts or joins its
-  own pass. `GameContextSyncLifetime.test.ts` covers joining a background
-  upload, an edit made mid-pass, an A/B account hand-off, and a further account
-  change; the first three fail without the change.
+  pass only as a release signal, rechecks the account, then registers a waiter
+  in `src/lib/syncWaiters.ts` and starts or joins its own pass. The waiter
+  settles when every matching game is clean, has finished an upload that
+  started after the flush asked, or is not due and not uploading; it never
+  waits for unrelated games, which can keep the worker loop running. Stale
+  waiters settle without reading storage. `GameContextSyncLifetime.test.ts`
+  covers joining a background upload, a mid-pass edit, an A/B account
+  hand-off, a further account change, and a target that settles while
+  unrelated uploads keep running (automatic effects on).

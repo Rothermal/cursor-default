@@ -372,4 +372,47 @@ describe('flush waits for the running sync (SYN-1A)', () => {
     expect(await flushB).toMatchObject({ ok: false })
     expect(harness.sync).toHaveBeenCalledOnce()
   })
+
+  it('settles once the target game is done while unrelated games keep retrying', async () => {
+    harness.automatic = true
+    let timerId = 0
+    const timers = new Map<number, { callback: () => void; delay: number }>()
+    vi.stubGlobal('window', {
+      setTimeout: (callback: () => void, delay: number) => { const id = ++timerId; timers.set(id, { callback, delay }); return id },
+      clearTimeout: (id: number) => timers.delete(id),
+    })
+    const unrelatedOne = boundBaseball('cloud-u1', 'Unrelated one')
+    const unrelatedTwo = boundBaseball('cloud-u2', 'Unrelated two')
+    const target = boundBaseball('cloud-t', 'Target')
+    saveActiveGameState(unrelatedOne, 'account-a'); parkActiveGame('account-a')
+    saveActiveGameState(unrelatedTwo, 'account-a'); parkActiveGame('account-a')
+    saveActiveGameState(target, 'account-a')
+    harness.state = target
+    const targetId = getActiveLocalGameId('account-a')!
+    let finishTarget!: (value: unknown) => void
+    const unrelated: Array<(reason: unknown) => void> = []
+    harness.sync.mockImplementation((input: { localGameId: string }) => input.localGameId === targetId
+      ? new Promise(resolve => { finishTarget = resolve })
+      : new Promise((_, reject) => { unrelated.push(reject) }))
+    const api = render()
+    await drainAutomaticRenders()
+    expect(harness.sync).toHaveBeenCalledOnce()
+    expect(harness.sync.mock.calls[0][0]).toMatchObject({ localGameId: targetId })
+
+    const flush = track(api.flushCloudGameSync('cloud-t'))
+    await drainAutomaticRenders()
+    expect(flush.settled).toBe(false)
+
+    finishTarget(synced(target))
+    await drainAutomaticRenders()
+    expect(unrelated).toHaveLength(1)
+    expect(flush.settled).toBe(true)
+    expect(await flush.promise).toEqual({ ok: true })
+
+    // The worker keeps going on the unrelated games; the flush stayed settled throughout.
+    unrelated[0](new Error('network timeout'))
+    await drainAutomaticRenders()
+    expect(unrelated).toHaveLength(2)
+    expect(getParkedGameRecord(targetId, 'account-a')?.sync.dirty).toBe(false)
+  })
 })
