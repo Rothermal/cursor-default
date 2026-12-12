@@ -71,6 +71,13 @@ import { isPersistedSyncLastErrorNetworkish, logClientSyncError } from '../lib/l
 import { sanitizePlayerIdMapForCloud } from '../lib/uuidValidation'
 import { playerIdMapForRoster, shotChartForRoster } from '../lib/rosterAlignment'
 import { normalizeGameEventStream } from '../lib/gameEvents/stream'
+import {
+  addSyncWaiter,
+  beginSyncAttempt,
+  createSyncWaitState,
+  finishSyncAttempt,
+  notifySyncWaiters,
+} from '../lib/syncWaiters'
 import { normalizeSportGameState } from '../lib/sportGameState/state'
 import { eventCloudPolicyForState, normalizeEventCloudPolicyState } from '../lib/eventCloudPolicy'
 import { retiredGameAuthorityForHydration } from '../lib/legacyGameRetirement'
@@ -425,6 +432,9 @@ export function GameProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef(state)
   const syncInFlightRef = useRef(false)
   const queueAnotherSyncRef = useRef(false)
+  /** The running worker pass and the account lifetime that owns it (SYN-1A). */
+  const syncRunRef = useRef<{ owner: object; promise: Promise<void> } | null>(null)
+  const syncWaitRef = useRef(createSyncWaitState())
   /** Seeded from localStorage so cloud hydration cannot race ahead of the pending-sync restore effect. */
   const pendingSyncRef = useRef(getPendingSyncFlag())
   const debounceTimerRef = useRef<number | null>(null)
@@ -1195,10 +1205,15 @@ export function GameProvider({ children }: { children: ReactNode }) {
 
     if (syncInFlightRef.current) {
       queueAnotherSyncRef.current = true
-      return
+      // Callers that need their own account's upload use runOwnCloudSync, which never
+      // treats another account's run as its own.
+      return syncRunRef.current?.promise
     }
 
     syncInFlightRef.current = true
+    let releaseRun!: () => void
+    const run = { owner: account, promise: new Promise<void>(resolve => { releaseRun = resolve }) }
+    syncRunRef.current = run
     try {
       do {
         if (!isCurrentAccount()) return
@@ -1206,27 +1221,64 @@ export function GameProvider({ children }: { children: ReactNode }) {
         const dirtyRecords = listDirtyParkedGameRecords(userId)
         if (dirtyRecords.length === 0) break
 
-        for (const record of dirtyRecords) {
+        for (const listed of dirtyRecords) {
           if (!isCurrentAccount()) return
-          await syncParkedRecord(record)
+          // The batch was listed before earlier uploads awaited; upload the record as it is now,
+          // so an edit made meanwhile is never replaced by the older snapshot (SYN-1A).
+          const record = listDirtyParkedGameRecords(userId)
+            .find(candidate => candidate.localGameId === listed.localGameId)
+          if (!record) continue
+          const attempt = beginSyncAttempt(syncWaitRef.current, record.localGameId)
+          try {
+            await syncParkedRecord(record)
+          } finally {
+            finishSyncAttempt(syncWaitRef.current, record.localGameId, attempt)
+          }
         }
       } while (queueAnotherSyncRef.current)
     } finally {
       syncInFlightRef.current = false
+      if (syncRunRef.current === run) syncRunRef.current = null
       if (queueAnotherSyncRef.current && !isCurrentAccount() && accountRef.current.active) {
         // The current account's effect must claim the released worker, not this stale owner.
         setSyncRetryTick(tick => tick + 1)
       }
       refreshParkingState()
+      notifySyncWaiters(syncWaitRef.current, account)
+      releaseRun()
     }
-  }, [isConfigured, isCurrentAccount, isOnline, refreshParkingState, syncParkedRecord, userId])
+  }, [account, isConfigured, isCurrentAccount, isOnline, refreshParkingState, syncParkedRecord, userId])
+
+  /**
+   * Resolve once this account's worker has finished the matching games (SYN-1A): an upload that
+   * started after this call has settled, or the game has nothing left the worker will send now.
+   * Another account's run is awaited only as a worker-release signal. Unrelated games that keep
+   * retrying never hold the caller.
+   */
+  const runOwnCloudSync = useCallback(async (matches: (record: ParkedGameRecord) => boolean) => {
+    for (;;) {
+      if (!isCurrentAccount() || !userId) return
+      const running = syncInFlightRef.current ? syncRunRef.current : null
+      if (running && running.owner !== account) {
+        await running.promise
+        continue
+      }
+      const waiter = addSyncWaiter(syncWaitRef.current, account, userId, isCurrentAccount, matches)
+      void runCloudSync()
+      waiter.settleIfIdle(syncInFlightRef.current ? syncRunRef.current?.owner ?? null : null)
+      await waiter.promise
+      return
+    }
+  }, [account, isCurrentAccount, runCloudSync, userId])
 
   const flushCloudSync = useCallback(async (): Promise<FlushCloudSyncResult> => {
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current)
       debounceTimerRef.current = null
     }
-    await runCloudSync()
+    if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }
+    const flushedId = getActiveLocalGameId(userId)
+    await runOwnCloudSync(record => record.localGameId === flushedId)
     if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }
     const activeId = getActiveLocalGameId(userId)
     const activeRecord = activeId ? getParkedGameRecord(activeId, userId) : null
@@ -1237,11 +1289,17 @@ export function GameProvider({ children }: { children: ReactNode }) {
     if (!isOnline || s.cloudSync.status === 'offline') {
       return { ok: false, reason: 'Offline — connect to sync before continuing' }
     }
-    if (activeRecord?.sync.dirty || shouldDeferCloudResumeHydration(s, getPendingSyncFlag())) {
+    // The flush waits only for the active game, so judge it by its own record. Other games'
+    // pending uploads stay in the global flag, which still guards hydration and the
+    // missing-record fallback.
+    const unsynced = activeRecord
+      ? activeRecord.sync.dirty || shouldDeferCloudResumeHydration(s, false)
+      : shouldDeferCloudResumeHydration(s, getPendingSyncFlag())
+    if (unsynced) {
       return { ok: false, reason: 'Latest changes could not be synced. Try again.' }
     }
     return { ok: true }
-  }, [isCurrentAccount, isOnline, runCloudSync, userId])
+  }, [isCurrentAccount, isOnline, runOwnCloudSync, userId])
 
   const recoverDeletedEventParticipantSources = useCallback(
     async (): Promise<FlushCloudSyncResult> => {
@@ -1271,7 +1329,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       }
       stateRef.current = recoveryState
       dispatch({ type: 'HYDRATE_STATE', state: recoveryState })
-      await runCloudSync()
+      await runOwnCloudSync(record => record.localGameId === localGameId)
       if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }
 
       const result = getParkedGameRecord(localGameId, userId)?.gameState ?? stateRef.current
@@ -1283,7 +1341,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       }
       return { ok: true }
     },
-    [isCurrentAccount, runCloudSync, userId]
+    [isCurrentAccount, runOwnCloudSync, userId]
   )
 
   const flushCloudGameSync = useCallback(async (
@@ -1293,7 +1351,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(debounceTimerRef.current)
       debounceTimerRef.current = null
     }
-    await runCloudSync()
+    await runOwnCloudSync(record => record.gameState.cloudSync.gameId === gameId)
     if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }
     if (!isOnline) {
       return { ok: false, reason: 'Offline - connect to sync before continuing' }
@@ -1328,7 +1386,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       }
     }
     return { ok: true }
-  }, [isCurrentAccount, isOnline, runCloudSync, userId])
+  }, [isCurrentAccount, isOnline, runOwnCloudSync, userId])
 
   const enableEventCloudSync = useCallback(async (): Promise<FlushCloudSyncResult> => {
     if (!isCurrentAccount()) return { ok: false, reason: ACCOUNT_CHANGED_REASON }

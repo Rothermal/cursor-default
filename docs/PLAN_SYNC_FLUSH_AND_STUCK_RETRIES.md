@@ -1,6 +1,6 @@
 # SYN-1 - Finalize waits for sync; stuck games stop retrying
 
-**Status:** Proposed. Implementation waits for owner approval of this plan.
+**Status:** Approved (#525). SYN-1A implemented for review; SYN-1B next.
 **Scope:** `src/context/GameContext.tsx` cloud sync worker, `src/lib/gameParking.ts`
 retry scheduling, and the finalize/flush callers in Game Info and summaries.
 **Trigger:** 2026-12-12 field report. The Basketball game "Rebels vs Centinial"
@@ -177,3 +177,22 @@ No data change is required for the Centinial game. The cloud has every event.
 Once 1A ships, Sync and Review finalizes it even while other games sync. Once
 1B ships, the Wayzata and Baseball test copies show their error and stop
 retrying. Clearing or exporting them stays the owner's choice.
+
+## 6. Delivery record
+
+- **SYN-1A:** `GameContext` keeps `syncRunRef` (`{ owner, promise }`) for the
+  running worker pass. `runOwnCloudSync(matches)` (used by `flushCloudSync`,
+  `flushCloudGameSync` and deleted-source recovery) awaits another account's
+  pass only as a release signal, rechecks the account, then registers a waiter
+  in `src/lib/syncWaiters.ts` and starts or joins its own pass. The waiter
+  settles when every matching game is clean, has finished an upload that
+  started after the flush asked, or is not due and not uploading; it never
+  waits for unrelated games, which can keep the worker loop running. Stale
+  waiters settle without reading storage. `GameContextSyncLifetime.test.ts`
+  covers joining a background upload, a mid-pass edit, an A/B account
+  hand-off, a further account change, and a target that settles while
+  unrelated uploads keep running (automatic effects on). The worker re-reads
+  each queued record just before uploading it, so an edit made while an
+  earlier game uploaded is sent instead of the batch's older snapshot.
+  `flushCloudSync` judges the active game by its own record; the global
+  pending flag still applies when that record is missing.
