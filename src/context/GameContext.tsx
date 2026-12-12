@@ -1221,8 +1221,13 @@ export function GameProvider({ children }: { children: ReactNode }) {
         const dirtyRecords = listDirtyParkedGameRecords(userId)
         if (dirtyRecords.length === 0) break
 
-        for (const record of dirtyRecords) {
+        for (const listed of dirtyRecords) {
           if (!isCurrentAccount()) return
+          // The batch was listed before earlier uploads awaited; upload the record as it is now,
+          // so an edit made meanwhile is never replaced by the older snapshot (SYN-1A).
+          const record = listDirtyParkedGameRecords(userId)
+            .find(candidate => candidate.localGameId === listed.localGameId)
+          if (!record) continue
           const attempt = beginSyncAttempt(syncWaitRef.current, record.localGameId)
           try {
             await syncParkedRecord(record)
@@ -1284,7 +1289,13 @@ export function GameProvider({ children }: { children: ReactNode }) {
     if (!isOnline || s.cloudSync.status === 'offline') {
       return { ok: false, reason: 'Offline — connect to sync before continuing' }
     }
-    if (activeRecord?.sync.dirty || shouldDeferCloudResumeHydration(s, getPendingSyncFlag())) {
+    // The flush waits only for the active game, so judge it by its own record. Other games'
+    // pending uploads stay in the global flag, which still guards hydration and the
+    // missing-record fallback.
+    const unsynced = activeRecord
+      ? activeRecord.sync.dirty || shouldDeferCloudResumeHydration(s, false)
+      : shouldDeferCloudResumeHydration(s, getPendingSyncFlag())
+    if (unsynced) {
       return { ok: false, reason: 'Latest changes could not be synced. Try again.' }
     }
     return { ok: true }

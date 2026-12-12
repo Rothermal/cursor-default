@@ -4,7 +4,7 @@ import { createInitialState } from '../lib/gameReducer'
 import { sports } from '../config/sports'
 import { createBaseballEventGameState } from '../lib/baseball/setupBuilder'
 import { baseballSetup } from '../lib/baseball/testFixtures'
-import { saveActiveGameState, parkActiveGame, getActiveLocalGameId, getParkedGameRecord } from '../lib/gameParking'
+import { saveActiveGameState, parkActiveGame, getActiveLocalGameId, getParkedGameRecord, saveParkedGameRecordState } from '../lib/gameParking'
 import type { GameState } from '../types'
 import { resetCurrentAuthUserIdForTests, setCurrentAuthUserId } from '../lib/authIdentity'
 
@@ -414,5 +414,56 @@ describe('flush waits for the running sync (SYN-1A)', () => {
     await drainAutomaticRenders()
     expect(unrelated).toHaveLength(2)
     expect(getParkedGameRecord(targetId, 'account-a')?.sync.dirty).toBe(false)
+  })
+
+  function twoDirtyGames() {
+    const parked = boundBaseball('cloud-b', 'Parked game')
+    saveActiveGameState(parked, 'account-a'); parkActiveGame('account-a')
+    const parkedId = Object.keys(JSON.parse(localStorage.getItem('statkeeper_games_manifest')!).summaries)[0]
+    const active = boundBaseball('cloud-a', 'Active game')
+    saveActiveGameState(active, 'account-a')
+    harness.state = active
+    return { active, activeId: getActiveLocalGameId('account-a')!, parked, parkedId }
+  }
+
+  it('uploads the current copy of a queued game edited while an earlier upload was pending', async () => {
+    const { active, activeId, parked, parkedId } = twoDirtyGames()
+    let finishActive!: (value: unknown) => void
+    harness.sync.mockImplementation((input: { localGameId: string; state: GameState }) =>
+      input.localGameId === activeId
+        ? new Promise(resolve => { finishActive = resolve })
+        : Promise.resolve(synced(input.state)))
+    const api = render()
+    void api.flushCloudSync()
+    await vi.waitFor(() => expect(harness.sync).toHaveBeenCalledOnce())
+
+    const edited = { ...parked, gameInfo: { ...parked.gameInfo!, opponentName: 'Edited while queued' } }
+    saveParkedGameRecordState(parkedId, edited, 'account-a')
+    const flush = track(api.flushCloudGameSync('cloud-b'))
+    finishActive(synced(active))
+
+    expect(await flush.promise).toEqual({ ok: true })
+    expect(harness.sync).toHaveBeenCalledTimes(2)
+    expect(harness.sync.mock.calls[1][0]).toMatchObject({
+      localGameId: parkedId, state: { gameInfo: { opponentName: 'Edited while queued' } },
+    })
+    expect(getParkedGameRecord(parkedId, 'account-a')).toMatchObject({
+      sync: { dirty: false }, gameState: { gameInfo: { opponentName: 'Edited while queued' } },
+    })
+  })
+
+  it('judges the active-game flush by the active game while another game is still uploading', async () => {
+    const { active, activeId, parkedId } = twoDirtyGames()
+    const parkedUploads: Array<(value: unknown) => void> = []
+    harness.sync.mockImplementation((input: { localGameId: string; state: GameState }) =>
+      input.localGameId === activeId
+        ? Promise.resolve(synced(active))
+        : new Promise(resolve => { parkedUploads.push(resolve) }))
+    const flush = track(render().flushCloudSync())
+    await vi.waitFor(() => expect(parkedUploads).toHaveLength(1))
+
+    expect(await flush.promise).toEqual({ ok: true })
+    expect(getParkedGameRecord(parkedId, 'account-a')?.sync.dirty).toBe(true)
+    parkedUploads[0](synced(getParkedGameRecord(parkedId, 'account-a')!.gameState))
   })
 })

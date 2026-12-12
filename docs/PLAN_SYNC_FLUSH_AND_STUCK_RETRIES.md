@@ -191,4 +191,8 @@ retrying. Clearing or exporting them stays the owner's choice.
   waiters settle without reading storage. `GameContextSyncLifetime.test.ts`
   covers joining a background upload, a mid-pass edit, an A/B account
   hand-off, a further account change, and a target that settles while
-  unrelated uploads keep running (automatic effects on).
+  unrelated uploads keep running (automatic effects on). The worker re-reads
+  each queued record just before uploading it, so an edit made while an
+  earlier game uploaded is sent instead of the batch's older snapshot.
+  `flushCloudSync` judges the active game by its own record; the global
+  pending flag still applies when that record is missing.
