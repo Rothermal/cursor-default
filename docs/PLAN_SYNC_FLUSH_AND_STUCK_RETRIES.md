@@ -121,11 +121,20 @@ There are two kinds of stuck game, and they are held differently.
 8. The retry timer today caps its wait at 30 seconds and does not depend on
    `syncRetryTick`. With only a not-yet-due record, the early wake finds
    nothing due, changes no queue field, and nothing re-arms the timer, so the
-   retry can be missed for good. The timer will wait until the earliest
-   `nextAttemptAt` among eligible records (held records and held finals are
-   excluded), and its effect will also depend on `syncRetryTick`. Any early
-   wake then re-arms for the remaining time. Browsers clamp delays above about
-   24.8 days, which is far beyond 60 minutes.
+   retry can be missed for good. Two rules replace that:
+   - **The timer arms only for future deadlines.** It waits until the earliest
+     `nextAttemptAt` that is still later than now among eligible records (held
+     records and held finals are excluded), and its effect also depends on
+     `syncRetryTick`, so an early wake re-arms for the remaining time. A record
+     that is already due never arms a zero-delay timer, so a busy worker cannot
+     cause a stream of immediate wakes. Browsers clamp delays above about
+     24.8 days, which is far beyond 60 minutes.
+   - **The worker owns already-due records.** Before it releases, the worker
+     re-lists eligible records and runs another pass if any are due that it
+     has not attempted in this run. Each attempt either cleans the record or
+     sets a future `nextAttemptAt`, so the loop ends. A deadline that passes
+     while another game uploads is therefore picked up by the running worker,
+     not by the timer.
 
 Tests:
 - Basketball and Hockey finalized-elsewhere: the record is marked final, keeps
@@ -139,6 +148,10 @@ Tests:
 - Backoff with fake timers, one dirty game, and no edits, connectivity changes
   or other games: no upload before each deadline, and exactly one attempt at
   each of 5, 15 and 60 minutes.
+- Busy worker: game A's upload is deferred, and game B's deadline passes. The
+  timer does not re-arm at zero delay. The wake count stays bounded (at most
+  one per future deadline) while A is pending. Releasing A makes B upload
+  exactly once in the same worker run.
 
 ## 3. Out of scope
 
